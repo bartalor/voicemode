@@ -16,12 +16,14 @@ from pydub import AudioSegment
 from openai import AsyncOpenAI
 import httpx
 
-# Optional webrtcvad for silence detection
+# Optional Silero VAD for silence detection (replaces webrtcvad)
 try:
-    import webrtcvad
+    import torch
+    _silero_model = None
+    _silero_utils = None
     VAD_AVAILABLE = True
-except ImportError as e:
-    webrtcvad = None
+except ImportError:
+    torch = None
     VAD_AVAILABLE = False
 
 from voice_mode.server import mcp
@@ -826,19 +828,27 @@ def record_audio_with_silence_detection(max_duration: float, disable_silence_det
     logger.info(f"🎤 Recording with silence detection (max {max_duration}s)...")
     
     try:
-        # Initialize VAD with provided aggressiveness or default
-        effective_vad_aggressiveness = vad_aggressiveness if vad_aggressiveness is not None else VAD_AGGRESSIVENESS
-        vad = webrtcvad.Vad(effective_vad_aggressiveness)
-        
-        # Calculate chunk size (must be 10, 20, or 30ms worth of samples)
-        chunk_samples = int(SAMPLE_RATE * VAD_CHUNK_DURATION_MS / 1000)
-        chunk_duration_s = VAD_CHUNK_DURATION_MS / 1000
-        
-        # WebRTC VAD only supports 8000, 16000, or 32000 Hz
-        # We'll tell VAD we're using 16kHz even though we're recording at 24kHz
-        # This requires adjusting our chunk size to match what VAD expects
+        # Initialize Silero VAD
+        global _silero_model, _silero_utils
+        if _silero_model is None:
+            logger.info("Loading Silero VAD model...")
+            _silero_model, _silero_utils = torch.hub.load(
+                repo_or_dir='snakers4/silero-vad',
+                model='silero_vad',
+                trust_repo=True
+            )
+            logger.info("Silero VAD model loaded")
+        _silero_model.reset_states()
+
+        silero_threshold = float(os.getenv("VOICEMODE_SILERO_VAD_THRESHOLD", "0.3"))
+
+        # Silero expects 512 samples at 16kHz (32ms)
         vad_sample_rate = 16000
-        vad_chunk_samples = int(vad_sample_rate * VAD_CHUNK_DURATION_MS / 1000)
+        vad_chunk_samples = 512
+        chunk_duration_s = vad_chunk_samples / vad_sample_rate
+
+        # Calculate chunk size for recording at native sample rate
+        chunk_samples = int(SAMPLE_RATE * chunk_duration_s)
         
         # Recording state
         chunks = []
@@ -857,7 +867,7 @@ def record_audio_with_silence_detection(max_duration: float, disable_silence_det
         original_stdout = sys.stdout
         original_stderr = sys.stderr
         
-        logger.debug(f"VAD config - Aggressiveness: {effective_vad_aggressiveness} (param: {vad_aggressiveness}, default: {VAD_AGGRESSIVENESS}), "
+        logger.debug(f"VAD config - Silero threshold: {silero_threshold}, "
                     f"Silence threshold: {SILENCE_THRESHOLD_MS}ms, "
                     f"Min duration: {MIN_RECORDING_DURATION}s, "
                     f"Initial grace period: {INITIAL_SILENCE_GRACE_PERIOD}s")
@@ -867,10 +877,10 @@ def record_audio_with_silence_detection(max_duration: float, disable_silence_det
             logger.info(f"[VAD_DEBUG]   max_duration: {max_duration}s")
             logger.info(f"[VAD_DEBUG]   min_duration: {min_duration}s")
             logger.info(f"[VAD_DEBUG]   effective_min_duration: {max(MIN_RECORDING_DURATION, min_duration)}s")
-            logger.info(f"[VAD_DEBUG]   VAD aggressiveness: {effective_vad_aggressiveness}")
+            logger.info(f"[VAD_DEBUG]   Silero VAD threshold: {silero_threshold}")
             logger.info(f"[VAD_DEBUG]   Silence threshold: {SILENCE_THRESHOLD_MS}ms")
             logger.info(f"[VAD_DEBUG]   Sample rate: {SAMPLE_RATE}Hz (VAD using {vad_sample_rate}Hz)")
-            logger.info(f"[VAD_DEBUG]   Chunk duration: {VAD_CHUNK_DURATION_MS}ms")
+            logger.info(f"[VAD_DEBUG]   Chunk size: {vad_chunk_samples} samples ({chunk_duration_s*1000:.0f}ms)")
         
         def audio_callback(indata, frames, time, status):
             """Callback for continuous audio stream"""
@@ -912,24 +922,23 @@ def record_audio_with_silence_detection(max_duration: float, disable_silence_det
                         chunk_flat = chunk.flatten()
                         chunks.append(chunk_flat)
                         
-                        # For VAD, we need to downsample from 24kHz to 16kHz
-                        # Use scipy's resample for proper downsampling
-                        from scipy import signal
-                        # Calculate the number of samples we need after resampling
-                        resampled_length = int(len(chunk_flat) * vad_sample_rate / SAMPLE_RATE)
-                        vad_chunk = signal.resample(chunk_flat, resampled_length)
-                        # Take exactly the number of samples VAD expects
-                        vad_chunk = vad_chunk[:vad_chunk_samples].astype(np.int16)
-                        chunk_bytes = vad_chunk.tobytes()
-                        
+                        # For Silero VAD, downsample from 24kHz to 16kHz
+                        from scipy.signal import resample_poly
+                        # Normalize int16 to float32 [-1, 1] BEFORE resampling
+                        chunk_float = chunk_flat.astype(np.float32) / 32768.0
+                        # Exact rational resampling: 24kHz * (2/3) = 16kHz
+                        vad_chunk = resample_poly(chunk_float, 2, 3)
+                        vad_tensor = torch.FloatTensor(vad_chunk[:vad_chunk_samples])
+
                         # Check if chunk contains speech
                         try:
-                            is_speech = vad.is_speech(chunk_bytes, vad_sample_rate)
+                            speech_prob = _silero_model(vad_tensor, vad_sample_rate).item()
+                            is_speech = speech_prob > silero_threshold
                             if VAD_DEBUG:
                                 # Log VAD decision every 500ms for less spam
                                 if int(recording_duration * 1000) % 500 == 0:
                                     rms = np.sqrt(np.mean(chunk.astype(float)**2))
-                                    logger.info(f"[VAD_DEBUG] t={recording_duration:.1f}s: speech={is_speech}, RMS={rms:.0f}, state={'WAITING' if not speech_detected else 'ACTIVE'}")
+                                    logger.info(f"[VAD_DEBUG] t={recording_duration:.1f}s: speech={is_speech} (prob={speech_prob:.2f}, thresh={silero_threshold}), RMS={rms:.0f}, state={'WAITING' if not speech_detected else 'ACTIVE'}")
                         except Exception as vad_e:
                             logger.warning(f"VAD error: {vad_e}, treating as speech")
                             is_speech = True
