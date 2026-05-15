@@ -16,15 +16,33 @@ from pydub import AudioSegment
 from openai import AsyncOpenAI
 import httpx
 
-# Optional Silero VAD for silence detection (replaces webrtcvad)
-try:
-    import torch
-    _silero_model = None
-    _silero_utils = None
-    VAD_AVAILABLE = True
-except ImportError:
-    torch = None
-    VAD_AVAILABLE = False
+# Optional Silero VAD for silence detection (replaces webrtcvad).
+# torch is imported lazily on first recording to avoid ~475 MB resident per idle MCP server.
+torch = None
+_silero_model = None
+_silero_utils = None
+VAD_AVAILABLE = True  # optimistic; flipped to False if lazy import fails
+
+
+def _ensure_silero():
+    global torch, _silero_model, _silero_utils, VAD_AVAILABLE
+    if _silero_model is not None:
+        return True
+    if not VAD_AVAILABLE:
+        return False
+    try:
+        os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
+        import torch as _torch
+        torch = _torch
+        _silero_model, _silero_utils = _torch.hub.load(
+            repo_or_dir='snakers4/silero-vad',
+            model='silero_vad',
+            trust_repo=True,
+        )
+        return True
+    except Exception:
+        VAD_AVAILABLE = False
+        return False
 
 from voice_mode.server import mcp
 from voice_mode.conch import Conch
@@ -828,16 +846,10 @@ def record_audio_with_silence_detection(max_duration: float, disable_silence_det
     logger.info(f"🎤 Recording with silence detection (max {max_duration}s)...")
     
     try:
-        # Initialize Silero VAD
-        global _silero_model, _silero_utils
-        if _silero_model is None:
-            logger.info("Loading Silero VAD model...")
-            _silero_model, _silero_utils = torch.hub.load(
-                repo_or_dir='snakers4/silero-vad',
-                model='silero_vad',
-                trust_repo=True
-            )
-            logger.info("Silero VAD model loaded")
+        # Initialize Silero VAD (lazy import of torch happens here)
+        if not _ensure_silero():
+            logger.warning("Silero VAD unavailable, falling back to fixed duration recording")
+            return (record_audio(max_duration), True)
         _silero_model.reset_states()
 
         silero_threshold = float(os.getenv("VOICEMODE_SILERO_VAD_THRESHOLD", "0.3"))
