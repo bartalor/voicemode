@@ -16,33 +16,9 @@ from pydub import AudioSegment
 from openai import AsyncOpenAI
 import httpx
 
-# Optional Silero VAD for silence detection (replaces webrtcvad).
-# torch is imported lazily on first recording to avoid ~475 MB resident per idle MCP server.
-torch = None
-_silero_model = None
-_silero_utils = None
-VAD_AVAILABLE = True  # optimistic; flipped to False if lazy import fails
-
-
-def _ensure_silero():
-    global torch, _silero_model, _silero_utils, VAD_AVAILABLE
-    if _silero_model is not None:
-        return True
-    if not VAD_AVAILABLE:
-        return False
-    try:
-        os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
-        import torch as _torch
-        torch = _torch
-        _silero_model, _silero_utils = _torch.hub.load(
-            repo_or_dir='snakers4/silero-vad',
-            model='silero_vad',
-            trust_repo=True,
-        )
-        return True
-    except Exception:
-        VAD_AVAILABLE = False
-        return False
+# Silero VAD runs in a subprocess (see voice_mode.vad) so torch unloads
+# between recordings, keeping the idle MCP server at ~140 MB instead of ~615 MB.
+from voice_mode.vad.silero_session import SileroVadSession, VadUnavailable
 
 from voice_mode.server import mcp
 from voice_mode.conch import Conch
@@ -828,13 +804,8 @@ def record_audio_with_silence_detection(max_duration: float, disable_silence_det
             - speech_detected: Boolean indicating if speech was detected during recording
     """
     
-    logger.info(f"record_audio_with_silence_detection called - VAD_AVAILABLE={VAD_AVAILABLE}, DISABLE_SILENCE_DETECTION={DISABLE_SILENCE_DETECTION}, min_duration={min_duration}")
-    
-    if not VAD_AVAILABLE:
-        logger.warning("webrtcvad not available, falling back to fixed duration recording")
-        # For fallback, assume speech is present since we can't detect
-        return (record_audio(max_duration), True)
-    
+    logger.info(f"record_audio_with_silence_detection called - DISABLE_SILENCE_DETECTION={DISABLE_SILENCE_DETECTION}, min_duration={min_duration}")
+
     if DISABLE_SILENCE_DETECTION or disable_silence_detection:
         if disable_silence_detection:
             logger.info("Silence detection disabled for this interaction by request")
@@ -846,11 +817,12 @@ def record_audio_with_silence_detection(max_duration: float, disable_silence_det
     logger.info(f"🎤 Recording with silence detection (max {max_duration}s)...")
     
     try:
-        # Initialize Silero VAD (lazy import of torch happens here)
-        if not _ensure_silero():
-            logger.warning("Silero VAD unavailable, falling back to fixed duration recording")
+        try:
+            vad_session = SileroVadSession()
+            vad_session.__enter__()
+        except VadUnavailable as e:
+            logger.warning(f"Silero VAD unavailable ({e}), falling back to fixed duration recording")
             return (record_audio(max_duration), True)
-        _silero_model.reset_states()
 
         silero_threshold = float(os.getenv("VOICEMODE_SILERO_VAD_THRESHOLD", "0.3"))
 
@@ -940,11 +912,11 @@ def record_audio_with_silence_detection(max_duration: float, disable_silence_det
                         chunk_float = chunk_flat.astype(np.float32) / 32768.0
                         # Exact rational resampling: 24kHz * (2/3) = 16kHz
                         vad_chunk = resample_poly(chunk_float, 2, 3)
-                        vad_tensor = torch.FloatTensor(vad_chunk[:vad_chunk_samples])
+                        vad_chunk_f32 = np.ascontiguousarray(vad_chunk[:vad_chunk_samples], dtype=np.float32)
 
                         # Check if chunk contains speech
                         try:
-                            speech_prob = _silero_model(vad_tensor, vad_sample_rate).item()
+                            speech_prob = vad_session.score(vad_chunk_f32)
                             is_speech = speech_prob > silero_threshold
                             if VAD_DEBUG:
                                 # Log VAD decision every 500ms for less spam
@@ -1079,6 +1051,8 @@ def record_audio_with_silence_detection(max_duration: float, disable_silence_det
             return (record_audio(max_duration), True)
             
         finally:
+            # Tear down the Silero subprocess so torch unloads from memory.
+            vad_session.__exit__(None, None, None)
             # Restore stdio
             if sys.stdin != original_stdin:
                 sys.stdin = original_stdin
@@ -1086,7 +1060,7 @@ def record_audio_with_silence_detection(max_duration: float, disable_silence_det
                 sys.stdout = original_stdout
             if sys.stderr != original_stderr:
                 sys.stderr = original_stderr
-    
+
     except Exception as e:
         logger.error(f"VAD initialization failed: {e}")
         logger.info("Falling back to fixed duration recording")
